@@ -1158,8 +1158,15 @@ class Overlay:
         return os.path.join(BASE, "乐谱")
 
     def _init_sheets(self):
+        from bugu import restore_downloads
+
+        folder = self._sheet_dir()
         try:
-            self.sheets = encore.load(self._sheet_dir())
+            restore_downloads(folder)
+        except OSError as exc:
+            self._log(f"恢复已下载谱面失败：{exc}")
+        try:
+            self.sheets = encore.load(folder)
         except Exception:
             self.sheets = []
         self._enter_list()
@@ -1340,17 +1347,22 @@ class Overlay:
                     break
             if not click:
                 return
-            if self._hit(x,y,self._btn_rects.get("free")):
+            online = self._hit(x,y,self._btn_rects.get("online"))
+            if online or self._hit(x,y,self._btn_rects.get("free")):
                 self.panel="free"
                 self.notes=[]
                 user32.ShowWindow(self.hwnd,0)
                 self._tray_remove()
                 try:
-                    encore.free_play(self)
+                    if online:
+                        import bugu
+                        bugu.show(self)
+                    else:
+                        encore.free_play(self)
                 except Exception as exc:
                     import traceback
                     self._log(traceback.format_exc())
-                    self._toast("随心弹启动失败："+str(exc))
+                    self._toast(("在线曲库" if online else "随心弹")+"启动失败："+str(exc))
                 finally:
                     self._tray_add()
                     self._enter_list()

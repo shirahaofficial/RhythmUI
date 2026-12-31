@@ -78,6 +78,8 @@ def library(a,frame,font,pick):
         a._btn_rects['free']=c.button(205,24,97,36,'随心弹',True)
         a._mode_rect=c.button(310,24,96,36,'%s 键模式'%a.cfg.get('mode',7))
     c.text(28,88,'共 %d 首'%n,15,MUTED)
+    if not pick:
+        a._btn_rects['online']=c.button(110,72,100,31,'在线曲库')
     c.text(400,88,'点击编辑' if pick else '点击演奏    /    个人最佳',15,TEAL,'right')
     a.list_scroll=max(0,min(a.list_scroll,n-count))
     a._row_rects,a._row_ids=[],[]

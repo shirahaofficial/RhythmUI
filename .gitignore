@@ -1,5 +1,8 @@
 # 个人配置与日志（每人本地不同）
 config.json
+bugu-catalog-v3.json
+/乐谱/布谷小调下载/
+/乐谱/布谷 · *.txt
 校准日志.txt
 错误日志.log
 *.log
