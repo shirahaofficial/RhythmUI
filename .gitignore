@@ -4,6 +4,7 @@ bugu-catalog-v3.json
 /乐谱/布谷小调下载/
 /乐谱/布谷 · *.txt
 校准日志.txt
+/dance/实测日志.txt
 错误日志.log
 *.log
 
@@ -18,3 +19,6 @@ __pycache__/
 Thumbs.db
 desktop.ini
 .DS_Store
+/随心弹/导入曲库.txt
+/乐谱/已删除乐谱/
+/乐谱/录制 · *.txt

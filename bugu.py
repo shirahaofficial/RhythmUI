@@ -2,6 +2,7 @@
 import json
 import os
 from pathlib import Path
+import rhythm_theme
 import queue
 import re
 import sys
@@ -175,12 +176,68 @@ def store_arrangement(folder, chart):
     raise ValueError("同名曲目过多")
 
 
+def mark_download(folder, song_id):
+    # 老版本会在启动时扫描原始 JSON，不能把用户已删除或仅导入随心弹的曲目重新加入。
+    path = Path(folder) / DOWNLOAD_DIRECTORY / "已处理目录.txt"
+    ids = set(path.read_text("utf8").splitlines()) if path.exists() else set()
+    if song_id not in ids:
+        write_atomic(path, ("\n".join(sorted(ids | {song_id})) + "\n").encode("utf8"))
+
+
 def restore_downloads(folder):
-    for song in downloaded_songs(folder).values():
+    index = Path(folder) / DOWNLOAD_DIRECTORY / "已处理目录.txt"
+    known = set(index.read_text("utf8").splitlines()) if index.exists() else set()
+    for ident, song in downloaded_songs(folder).items():
+        if ident in known:
+            continue
         try:
             store_arrangement(folder, arrangement(song.get("title"), recorder_steps(song)))
+            mark_download(folder, ident)
         except (ValueError, OSError):
             continue
+
+
+def store_free(folder, chart):
+    """随心弹按用户输入推进，只导入音符和休止，不把毫秒数当音符。"""
+    name, text = chart
+    name = re.sub(r'[＝=：:\r\n\t]', ' ', name).strip()
+    notes = re.findall(r'\[\d+\]([0-7])', text.splitlines()[-1])
+    if not notes or not any(n != '0' for n in notes):
+        raise ValueError("没有可演奏的音符")
+    path = Path(folder) / "导入曲库.txt"
+    raw = path.read_bytes() if path.exists() else b""
+    entries = {}
+    for line in raw.decode("utf-8-sig").splitlines():
+        key, sep, seq = line.partition("=")
+        if sep:
+            entries[key.strip()] = seq.split()
+    candidate = name
+    i = 1
+    while candidate in entries:
+        if entries[candidate] == notes:
+            return candidate
+        i += 1
+        candidate = f"{name} ({i})"
+    prefix = b"\n" if raw and not raw.endswith(b"\n") else b""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    write_atomic(path, raw + prefix + (candidate+" = "+" ".join(notes)+"\n").encode("utf8"))
+    return candidate
+
+
+def import_chart(folder, chart, targets):
+    game, free = targets
+    if not game and not free:
+        raise ValueError("请至少选择一个导入位置")
+    if free:
+        store_free(Path(folder).parent / "随心弹", chart)
+    if game:
+        try:
+            return store_arrangement(folder, chart)
+        except (OSError, ValueError) as exc:
+            if free:
+                raise ValueError(f"随心弹已导入，音游导入失败。{exc}") from exc
+            raise
+    return None
 
 
 def author_homepage(row):
@@ -293,76 +350,10 @@ def write_preview(path, song):
     return previous
 
 
-def style_catalog(root, ttk):
-    from PIL import Image, ImageDraw, ImageTk
-    from songbook import CREAM, HONEY, INK, LINE, MINT, MUTED, PAPER, TEAL
-
-    font = ("Microsoft YaHei UI", 10)
-    style = ttk.Style(root)
-    style.theme_use("clam")
-    style.configure("Catalog.TFrame", background=CREAM)
-    style.configure("Catalog.Title.TLabel", background=CREAM, foreground=INK,
-                    font=("Microsoft YaHei UI", 20, "bold"))
-    style.configure("Catalog.Muted.TLabel", background=CREAM, foreground=MUTED, font=font)
-    style.configure("Catalog.Rule.TSeparator", background=LINE)
-    style.configure(
-        "Catalog.TEntry", font=font, padding=(12, 8), fieldbackground=PAPER,
-        foreground=INK, insertcolor=INK, bordercolor=LINE, lightcolor=PAPER, darkcolor=PAPER,
-    )
-    style.map("Catalog.TEntry", bordercolor=[("focus", TEAL)])
-    style.configure(
-        "Catalog.Treeview", background=PAPER, fieldbackground=PAPER, foreground=INK,
-        font=font, rowheight=max(32, round(25 * float(root.tk.call("tk", "scaling")))),
-        borderwidth=0, padding=0,
-    )
-    style.map("Catalog.Treeview", background=[("selected", MINT)], foreground=[("selected", TEAL)])
-    style.configure(
-        "Catalog.Treeview.Heading", font=("Microsoft YaHei UI", 10, "bold"),
-        background="#f3e8ce", foreground=INK, padding=(8, 8), relief="flat",
-    )
-    style.map("Catalog.Treeview.Heading", background=[("active", "#f3e8ce")])
-    style.configure(
-        "Catalog.Vertical.TScrollbar", background=TEAL, troughcolor="#f3e8ce",
-        bordercolor=PAPER, lightcolor=TEAL, darkcolor=TEAL, arrowcolor=PAPER,
-        relief="flat", arrowsize=10, borderwidth=0,
-    )
-    style.map("Catalog.Vertical.TScrollbar", background=[("active", "#338578")])
-
-    images = []
-    button_contents = style.layout("TButton")[0][1]["children"]
-    for name, colors, foreground in (
-        ("Action", ("#f3e8ce", "#f8eedb", "#f2cf81", HONEY), INK),
-        ("Primary", (TEAL, "#e9e2cf", "#19574e", "#338578"), CREAM),
-    ):
-        variants = []
-        for color in colors:
-            image = Image.new("RGBA", (38, 38))
-            ImageDraw.Draw(image).rounded_rectangle((0, 0, 37, 37), radius=18, fill=color)
-            variants.append(ImageTk.PhotoImage(image, master=root))
-        images.extend(variants)
-        normal, disabled, pressed, active = variants
-        element = f"Catalog.{name}.background"
-        style.element_create(
-            element, "image", normal, ("disabled", disabled), ("pressed", pressed),
-            ("active", active), border=18, padding=0, sticky="nsew",
-        )
-        name = f"Catalog.{name}.TButton"
-        style.layout(name, [(element, {"sticky": "nsew", "children": button_contents})])
-        style.configure(name, font=font, foreground=foreground, background=CREAM,
-                        padding=(15, 6), width=0, focusthickness=1)
-        style.map(name, foreground=[("disabled", MUTED)], background=[("disabled", CREAM)])
-
-    style.configure("Catalog.Link.TButton", font=font, foreground=TEAL, background=CREAM,
-                    lightcolor=CREAM, darkcolor=CREAM, bordercolor=CREAM, padding=(7, 2))
-    style.map("Catalog.Link.TButton", foreground=[("disabled", MUTED)],
-              background=[("active", MINT)], relief=[("pressed", "flat")])
-    return images
-
-
 def show(app):
     import encore
     import winsound
-    from songbook import CREAM, HONEY, INK, LINE, MINT, PAPER, TEAL
+    from songbook import library_position, CREAM, HONEY, INK, LINE, MINT, PAPER, TEAL
 
     base = Path(__file__).resolve().parent
     lib = str(base/"随心弹")
@@ -374,11 +365,15 @@ def show(app):
     from tkinter import filedialog, messagebox, ttk
 
     root = tk.Tk()
-    root.title("在线曲库 · 布谷小调 · 竖笛")
-    root.geometry("860x610")
-    root.minsize(690, 480)
+    root.title("RhythmUI · 在线曲库")
+    # 选曲层隐藏后，新建的 Tk 窗口不会继承它的置顶状态。
+    root.attributes("-topmost", True)
+    width = min(root.winfo_screenwidth()-36, max(900, round(root.winfo_screenwidth()*.38)))
+    height = min(root.winfo_screenheight()-85, max(660, round(root.winfo_screenheight()*.60)))
+    root.geometry(f"{width}x{height}+{max(0,root.winfo_screenwidth()-width-36)}+{max(0,(root.winfo_screenheight()-height)//2-24)}")
+    root.minsize(min(690,width), min(520,height))
     root.configure(background=LINE)
-    root.catalog_images = style_catalog(root, ttk)
+    rhythm_theme.install(root, ttk)
     icon_path = base / "assets" / "icon.png"
     if icon_path.is_file():
         icon = tk.PhotoImage(master=root, file=icon_path)
@@ -395,14 +390,7 @@ def show(app):
 
     heading = ttk.Frame(panel, style="Catalog.TFrame")
     heading.grid(row=0, column=0, sticky="ew", pady=(0, 16))
-    badge = tk.Canvas(heading, width=44, height=44, background=CREAM, highlightthickness=0)
-    badge.create_oval(1, 1, 43, 43, fill=TEAL, outline="")
-    badge.create_text(22, 21, text="♫", font=("Segoe UI Symbol", 18, "bold"), fill=HONEY)
-    badge.pack(side="left", padx=(0, 12))
-    titles = ttk.Frame(heading, style="Catalog.TFrame")
-    titles.pack(side="left")
-    ttk.Label(titles, text="在线曲库", style="Catalog.Title.TLabel").pack(anchor="w")
-    ttk.Label(titles, text="布谷小调 · 竖笛", style="Catalog.Muted.TLabel").pack(anchor="w")
+    rhythm_theme.heading(heading, "在线曲库", "布谷小调 · 竖笛")
     ttk.Button(heading, text="返回选曲", command=root.destroy, style="Catalog.Action.TButton").pack(side="right")
 
     search_bar = ttk.Frame(panel, style="Catalog.TFrame")
@@ -444,7 +432,15 @@ def show(app):
     notice.grid(row=4, column=0, sticky="ew", pady=(3, 9))
     ttk.Separator(panel, style="Catalog.Rule.TSeparator").grid(row=5, column=0, sticky="ew")
     footer = ttk.Frame(panel, style="Catalog.TFrame")
-    footer.grid(row=6, column=0, sticky="ew", pady=(11, 0))
+    to_game = tk.BooleanVar(root, True)
+    to_free = tk.BooleanVar(root, False)
+    targets_bar = tk.Frame(panel, bg=CREAM)
+    targets_bar.grid(row=6, column=0, sticky="ew", pady=(10,0))
+    ttk.Label(targets_bar,text="导入到",style="Catalog.Muted.TLabel").pack(side="left",padx=(0,10))
+    for title,var in [("我的乐谱",to_game), ("随心弹",to_free)]:
+        rhythm_theme.destination(targets_bar,title,var).pack(side="left",padx=(0,10))
+    ttk.Label(targets_bar,text="可多选 · 随心弹由你控制节奏",style="Catalog.Muted.TLabel").pack(side="right")
+    footer.grid(row=7, column=0, sticky="ew", pady=(11, 0))
     footer.columnconfigure(0, weight=1)
     import_actions = ttk.Frame(footer, style="Catalog.TFrame")
     song_actions = ttk.Frame(footer, style="Catalog.TFrame")
@@ -471,7 +467,7 @@ def show(app):
 
     def selection_changed(*_):
         selected = table.selection()
-        available = selected and selected[0] in library
+        available = selected and (selected[0] in library or selected[0] in downloaded) and not download_in_progress
         add.config(state="normal" if available else "disabled")
         row = visible.get(selected[0], {}) if selected else {}
         song_id = row.get("id")
@@ -631,8 +627,20 @@ def show(app):
     def update_local_library(name):
         app.sheets = encore.load(sheet_dir)
         app.sheet_index = -1
-        app.list_scroll = next((i for i, sheet in enumerate(app.sheets) if sheet["name"] == name), 0)
+        app.list_scroll = library_position(app,name)
         app.cfg["sheet"] = name
+
+    def import_selected(chart, targets):
+        name = import_chart(sheet_dir, chart, targets)
+        if name:
+            update_local_library(name)
+        labels = "、".join(label for label, on in zip(("我的乐谱", "随心弹"), targets) if on)
+        msg = f"已加入{labels} · {name or chart[0]}"
+        status.set(msg)
+        app._toast(msg)
+
+    def destinations():
+        return to_game.get(), to_free.get()
 
     def start_download():
         nonlocal download_in_progress
@@ -642,7 +650,13 @@ def show(app):
         song_id = visible.get(selected[0], {}).get("id")
         if not isinstance(song_id, str) or not PUBLIC_ID.fullmatch(song_id) or song_id in unavailable:
             return
+        targets = destinations()
+        if not any(targets):
+            status.set("请至少选择一个导入位置")
+            return
         download_in_progress = True
+        for child in targets_bar.winfo_children():
+            if isinstance(child,tk.Checkbutton): child.config(state="disabled")
         selection_changed()
         status.set("正在下载布谷小调谱面…")
 
@@ -676,23 +690,24 @@ def show(app):
                 song, raw = result
                 downloads_dir.mkdir(parents=True, exist_ok=True)
                 filename = download_filename(song)
+                mark_download(sheet_dir, song_id)
                 write_atomic(downloads_dir / filename, raw)
                 downloaded[song_id] = song
                 search()
                 try:
                     chart = arrangement(song.get("title"), recorder_steps(song))
-                    name = store_arrangement(sheet_dir, chart)
-                    update_local_library(name)
+                    import_selected(chart, targets)
                 except (ValueError, OSError) as exc:
                     status.set("原始 JSON 已下载，自动入库失败。 " + str(exc))
                     return
-                status.set(f"已下载并加入「我的乐谱」 · {name}")
-                app._toast("已加入音游 · " + name)
+
             except OSError as exc:
                 status.set("保存谱面失败。")
                 messagebox.showerror("保存失败", str(exc), parent=root)
             finally:
                 download_in_progress = False
+                for child in targets_bar.winfo_children():
+                    if isinstance(child,tk.Checkbutton): child.config(state="normal")
                 selection_changed()
 
         threading.Thread(target=worker, daemon=True).start()
@@ -756,6 +771,13 @@ def show(app):
         return selected[0] if selected else None
 
     def save(paste=False, song=None):
+        if download_in_progress:
+            status.set("请等待当前下载完成")
+            return
+        targets = destinations()
+        if not any(targets):
+            status.set("请至少选择一个导入位置")
+            return
         try:
             if song is not None:
                 result = arrangement(song.get("title"), recorder_steps(song))
@@ -777,18 +799,18 @@ def show(app):
                     result = convert(path.read_text(encoding="utf-8-sig"), choose)
             if result is None:
                 return
-            name = store_arrangement(sheet_dir, result)
-            update_local_library(name)
+            import_selected(result, targets)
         except (ValueError, OSError, tk.TclError, RecursionError) as exc:
             messagebox.showerror("导入失败", str(exc), parent=root)
             return
         root.destroy()
-        app._toast("已加入音游 · "+name)
 
     def add_selected():
         selected = table.selection()
-        if selected and selected[0] in library:
-            save(song=library[selected[0]])
+        if selected:
+            song = library.get(selected[0]) or downloaded.get(selected[0])
+            if song:
+                save(song=song)
 
     source = ttk.Button(details, text="布谷小调 · 查看原谱", command=detail,
                         state="disabled", style="Catalog.Link.TButton")
@@ -825,6 +847,21 @@ def show(app):
         rows[:] = cached
         search()
         status.set("已加载本地目录。点击「刷新目录」获取最新曲目。")
+    def follow_game():
+        nonlocal top_timer
+        # 只在游戏或曲库自身位于前台时置顶，切回游戏时不抢键盘焦点。
+        on_top = app._game_active() or root.focus_displayof() is not None
+        if bool(root.attributes("-topmost")) != on_top:
+            root.attributes("-topmost", on_top)
+        top_timer = root.after(250, follow_game)
+
+    def cancel_follow(event):
+        if event.widget is root:
+            root.after_cancel(top_timer)
+
+    root.after_idle(root.lift)
+    top_timer = root.after(350, follow_game)
+    root.bind("<Destroy>", cancel_follow, add="+")
     try:
         root.mainloop()
     finally:

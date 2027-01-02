@@ -15,7 +15,13 @@ import threading
 import time
 import tkinter as tk
 from tkinter import font as tkfont
-from tkinter import messagebox
+from tkinter import messagebox, ttk
+from pathlib import Path
+
+if str(Path(__file__).resolve().parents[1]) not in sys.path:
+    sys.path.append(str(Path(__file__).resolve().parents[1]))
+import rhythm_theme
+from bugu import write_atomic
 
 try:
     ctypes.windll.shcore.SetProcessDpiAwareness(2)
@@ -418,28 +424,46 @@ def _notes_from_text(seq: str):
     return []
 
 
-def load_songs():
-    """返回 [(名字, [音符...])]，songs.txt 格式: 名字 = 1 2 3 4（也支持音名 C D E）"""
+def load_songs(sources=None):
+    """按文件和行号定位，重名曲目也可单独编辑或删除。"""
     songs = []
-    if os.path.isfile(SONGS_FILE):
+    if sources is not None:
+        sources.clear()
+    for path in (Path(SONGS_FILE).with_name("导入曲库.txt"), Path(SONGS_FILE)):
+        if not path.is_file():
+            continue
         try:
-            with open(SONGS_FILE, "r", encoding="utf-8-sig", errors="ignore") as f:
-                for line in f:
-                    line = line.strip().lstrip("\ufeff")
-                    if not line or line.startswith("#"):
-                        continue
-                    name, seq = _split_line(line)
-                    notes = _notes_from_text(seq)
-                    if notes:
-                        songs.append((name or f"曲子{len(songs) + 1}", notes))
-        except Exception:
-            songs = []          # 读不了就当没曲库，用内置的，别让程序起不来
-    if not songs:
-        songs = [
-            ("小星星", parse_notes("1 1 5 5 6 6 5 4 4 3 3 2 2 1")),
-            ("生日快乐", parse_notes("5 5 6 5 1 7 5 5 6 5 2 1")),
-        ]
+            raw = path.read_bytes()
+            lines = raw.decode("utf-8-sig").splitlines(keepends=True)
+        except (OSError,UnicodeError) as exc:
+            log_error(f"无法读取 {path.name}，保留原文件：{exc}")
+            continue
+        for i, line in enumerate(lines):
+            line = line.strip().lstrip("\ufeff")
+            if not line or line.startswith("#"):
+                continue
+            name, seq = _split_line(line)
+            notes = _notes_from_text(seq)
+            if notes:
+                songs.append((name or f"曲子{len(songs) + 1}", notes))
+                if sources is not None:
+                    sources.append((path, i, raw))
     return songs
+
+
+def change_song(source, replacement=None):
+    path, i, original = source
+    if path.read_bytes() != original:
+        raise ValueError("曲库文件已变化，请先点重读")
+    encoding = "utf-8-sig" if original.startswith(b"\xef\xbb\xbf") else "utf8"
+    lines = original.decode(encoding).splitlines(keepends=True)
+    if replacement is None:
+        del lines[i]
+    else:
+        name, notes = replacement
+        end = lines[i][len(lines[i].rstrip("\r\n")):]
+        lines[i] = name + " = " + " ".join(notes) + end
+    write_atomic(path, "".join(lines).encode(encoding))
 
 
 def parse_notes(text: str):
@@ -449,13 +473,6 @@ def parse_notes(text: str):
         if ch.isdigit():
             out.append(ch)
     return [c for c in out if c in NUM2KEY or c == "0"]
-
-
-def save_songs(songs):
-    with open(SONGS_FILE, "w", encoding="utf-8") as f:
-        f.write("# 每行一首：名字 = 音符序列（1~7，0 表示空拍不按键）\n")
-        for name, notes in songs:
-            f.write(f"{name} = {' '.join(notes)}\n")
 
 
 # ---------------- 外观 ----------------
@@ -503,14 +520,9 @@ def round_rect_points(x1, y1, x2, y2, r, steps=5):
 
 def flat_button(parent, text, command, bg=BTN_BG, fg=TEXT2, hover=BTN_HOV,
                 font=F_UI, padx=10, pady=4):
-    """扁平按钮：默认低调，悬停时轻微提亮"""
-    b = tk.Button(parent, text=text, command=command, font=font,
-                  bg=bg, fg=fg, activebackground=hover, activeforeground=fg,
-                  relief="flat", bd=0, highlightthickness=0,
-                  cursor="hand2", padx=padx, pady=pady)
-    b.bind("<Enter>", lambda e: b.config(bg=hover))
-    b.bind("<Leave>", lambda e: b.config(bg=bg))
-    return b
+    style="Catalog.Primary.TButton" if bg==ACCENT else "Catalog.Action.TButton"
+    return ttk.Button(parent,text=text,command=command,style=style,
+                      padding=(dp(padx),dp(pady)),cursor="hand2")
 
 
 def hairline_frame(parent, bg=CARD):
@@ -843,7 +855,7 @@ class SongDropdown(tk.Frame):
         name = self.names[i]
         self.close()
         if self.on_pick:
-            self.on_pick(name)
+            self.on_pick(i)
 
     def _on_popup_click(self, e):
         """grab 状态下点到弹窗外面（坐标跑到框外）就收起来"""
@@ -926,7 +938,7 @@ class KeyStrip(tk.Canvas):
             active = (d == self.current)
             flash = (d == self.flash)
             if active:
-                fill, outline, fg, sub = ACCENT, ACCENT, "#fff9e8", "#6b5322"
+                fill, outline, fg, sub = ACCENT, ACCENT, "#fff9e8", "#ffdf93"
             elif flash:
                 fill, outline, fg, sub = KEY_FLASH, "#4a5468", TEXT, TEXT3
             else:
@@ -1005,7 +1017,7 @@ class ProgressBar(tk.Canvas):
         if w <= 1:
             return
         y = h / 2.0
-        self.create_line(dp(2.5), y, w - dp(2.5), y, fill="#272c37", width=dp(4),
+        self.create_line(dp(2.5), y, w - dp(2.5), y, fill=HAIR, width=dp(4),
                          capstyle="round")
         fw = (w - dp(5)) * self.frac
         if fw > 1:
@@ -1020,7 +1032,8 @@ class App:
         self.events=[]
         self.saved=None
         self.pending_note=None
-        self.songs = load_songs()
+        self.sources = []
+        self.songs = load_songs(self.sources)
         self.idx_song = 0
         self.pos = 0
         self.running = True
@@ -1042,11 +1055,12 @@ class App:
         make_hotkey_file()               # 没有就生成一份带说明的 快捷键.txt
 
         self.root = tk.Tk()
-        self.root.title("随心弹 · 星布谷地")
+        self.root.title("RhythmUI · 随心弹")
         # 高 DPI: 窗口尺寸和字体一起按屏幕缩放走, 免得高缩放下文字被裁
         global GAME_TITLES
         GAME_TITLES = load_game_titles()
         apply_ui_scale(self.root)
+        rhythm_theme.install(self.root,ttk)
         # 按当前屏幕尺寸摆位置, 换分辨率也不会跑到屏幕外
         sw = self.root.winfo_screenwidth()
         sh = self.root.winfo_screenheight()
@@ -1059,7 +1073,7 @@ class App:
         self.root.attributes("-topmost", False)
         self._top_after = self.root.after(800, self._keep_top)
         self._flash_after=self.root.after(20, self._flash_tick)
-        self.root.configure(bg=BG)
+        self.root.configure(bg=BG,highlightthickness=5,highlightbackground=HAIR)
         self.root.resizable(False, False)
 
         self.song_var = tk.StringVar()
@@ -1089,9 +1103,9 @@ class App:
         # 顶部：标题 + 操作按钮
         head = tk.Frame(box, bg=BG)
         head.pack(fill="x")
-        tk.Label(head, text="星布谷地 · 随心弹", font=F_TTL,
-                 bg=BG, fg=TEXT).pack(side="left")
+        rhythm_theme.heading(head,"随心弹","手动演奏 · 录制")
         self.btn_top = flat_button(head, "置顶", self.toggle_top, fg=TEXT3)
+        self.btn_top.config(style="Catalog.Primary.TButton" if self.topmost else "Catalog.Action.TButton")
         self.btn_top.pack(side="right")
         self.btn_reload = flat_button(head, "", self.reload_songs, fg=TEXT3)
         self.btn_reload.pack(side="right", padx=(0, 8))
@@ -1106,7 +1120,7 @@ class App:
         self.record_button.pack(side="left")
         self.rec_label=tk.Label(tools,text="录制按住时长与起音间隔",bg=BG,fg=TEXT2,font=F_UI)
         self.rec_label.pack(side="left",padx=10)
-        flat_button(tools,"返回音游",self.on_close).pack(side="right")
+        flat_button(tools,"返回选曲",self.on_close).pack(side="right")
         flat_button(tools,"转调工具",self.converter).pack(side="right",padx=8)
 
         # 曲目选择
@@ -1116,7 +1130,15 @@ class App:
         self.song_btn = SongDropdown(srow, on_pick=self.select_song)
         self.song_btn.pack(side="left", padx=(10, 0))
         self.song_count = tk.Label(srow, text="", font=F_MONO, bg=BG, fg=TEXT3)
+        self.pending_delete = None
+        self.trash_image = rhythm_theme.trash_icon(srow)
+        self.trash = ttk.Button(srow, image=self.trash_image, style="Catalog.Danger.TButton",
+                                command=self.ask_delete, cursor="hand2")
+        self.trash.pack(side="right",padx=(6,0),ipadx=0)
+        self.confirm = ttk.Button(srow, text="确定",style="Catalog.Danger.TButton",
+                                  command=self.delete_current,cursor="hand2")
         self.song_count.pack(side="right")
+        self.root.bind("<Escape>",lambda event:self.cancel_delete())
         # 点到主窗口别处时把曲目弹窗收起来（grab 没吃到的兜底）
         self.root.bind("<Button-1>", lambda e: self.song_btn.close_if_open(), add="+")
 
@@ -1213,7 +1235,7 @@ class App:
         self.topmost = not self.topmost
         self._applied_top = self.topmost
         self.root.attributes("-topmost", self.topmost)
-        self.btn_top.config(fg=ACCENT if self.topmost else TEXT3)
+        self.btn_top.config(style="Catalog.Primary.TButton" if self.topmost else "Catalog.Action.TButton")
         self.set_status("已置顶（只在游戏前台时生效）" if self.topmost else "取消置顶")
 
     # ---------------- 改键 ----------------
@@ -1355,28 +1377,68 @@ class App:
         self._keydlg = None
 
     # ---- 曲库操作
+    def cancel_delete(self):
+        self.pending_delete = None
+        self.confirm.pack_forget()
+        self.trash.config(image=self.trash_image,text="",style="Catalog.Danger.TButton")
+        self.song_count.config(text=f"{len(self.songs)} 首",fg=TEXT3)
+
+    def ask_delete(self):
+        if self.pending_delete is not None:
+            self.cancel_delete()
+            return
+        if not self.songs or self.recording:
+            self.set_status("请先结束录制" if self.recording else "曲库为空")
+            return
+        self.release_all()
+        self.pending_delete = self.idx_song
+        self.trash.config(image="",text="取消",style="Catalog.Primary.TButton")
+        self.confirm.pack(side="right",before=self.song_count,padx=(6,0))
+        self.song_count.config(text="删除当前曲目？",fg="#903f33")
+
+    def delete_current(self):
+        idx = self.pending_delete
+        self.cancel_delete()
+        if idx is None or idx != self.idx_song or self.recording:
+            return
+        self.release_all()
+        try:
+            change_song(self.sources[idx])
+            self.songs = load_songs(self.sources)
+        except (OSError,ValueError) as exc:
+            self.set_status("删除失败 · "+str(exc))
+            return
+        self.idx_song = min(idx,max(0,len(self.songs)-1))
+        self.refresh_song_menu()
+        self.set_status("已从随心弹移除，音游乐谱不受影响")
+
     def refresh_song_menu(self):
+        self.cancel_delete()
         self.song_btn.set_songs([name for name, _ in self.songs], self.idx_song)
-        self.song_count.config(text=f"{len(self.songs)} 首")
+        self.trash.config(state="normal" if self.songs else "disabled")
         self.reset()
 
-    def select_song(self, name):
-        if self.recording and not self.finish_record(): return
+    def select_song(self, idx):
+        if self.recording and not self.finish_record():
+            self.song_btn.set_current(self.idx_song)
+            return
         self.release_all()
-        self.song_var.set(name)
-        for i, (n, _) in enumerate(self.songs):
-            if n == name:
-                self.idx_song = i
-                break
-        self.song_btn.set_current(self.idx_song)
+        self.idx_song = idx
+        self.song_var.set(self.songs[idx][0])
+        self.song_btn.set_current(idx)
         self.reset()
 
     def reload_songs(self):
         if self.recording and not self.finish_record(): return
         self.release_all()
-        """重新读 songs.txt 和 快捷键.txt（记事本改完不用重开程序）"""
-        keep = self.songs[self.idx_song][0]
-        self.songs = load_songs()
+        keep = self.songs[self.idx_song][0] if self.songs else None
+        sources = []
+        try:
+            songs = load_songs(sources)
+        except (OSError,ValueError) as exc:
+            self.set_status("读取失败 · "+str(exc))
+            return
+        self.sources, self.songs = sources, songs
         self.idx_song = 0
         for i, (n, _) in enumerate(self.songs):
             if n == keep:
@@ -1393,6 +1455,7 @@ class App:
         self.set_status(msg)
 
     def next_song(self):
+        if not self.songs: return
         if self.recording and not self.finish_record(): return
         self.release_all()
         self.idx_song = (self.idx_song + 1) % len(self.songs)
@@ -1401,14 +1464,15 @@ class App:
         self.reset()
 
     def reset(self):
+        self.cancel_delete()
         self.pos = 0
         self.pressed_list = []
         self.last_note = "-"
-        name, notes = self.songs[self.idx_song]
+        name, notes = self.songs[self.idx_song] if self.songs else ("",[])
         self.edit.delete(0, "end")
         self.edit.insert(0, " ".join(notes))
         self.update_ui()
-        self.set_status(f"已选择《{name}》，共 {len(notes)} 个音")
+        self.set_status(f"已选择《{name}》，共 {len(notes)} 个音" if name else "曲库为空，去在线曲库导入，或在下方输入数字保存")
 
     def _next_index(self, notes):
         """下一个"真正要按的音"的下标：空拍(0)会被自动跳过，所以不框空拍"""
@@ -1421,14 +1485,20 @@ class App:
         if threading.current_thread() is not threading.main_thread():
             self.ui_queue.put(("update", None))   # 不跨线程碰 Tk
             return
-        _, notes = self.songs[self.idx_song]
+        _, notes = self.songs[self.idx_song] if self.songs else ("",[])
         total = len(notes)
         nxt_i = self._next_index(notes)
         if self.flash_note is not None:
             if not self.flash_drawn:
                 self.flash_drawn = True
                 self.flash_shown_at = time.perf_counter()
-        if self.pos > total:
+        if not self.songs:
+            self.big.config(text="♪",fg=ACCENT)
+            self.prog_label.config(text="暂无曲目")
+            self.badge.set_key("")
+            self.strip.set_state(current=None,flash=None)
+            self.bar.set_frac(0.)
+        elif self.pos > total:
             self.big.config(text="✔", fg=GREEN)
             self.prog_label.config(text="按 %s 从头再来" % self.hotkeys["hold"], fg=TEXT3)
             self.badge.set_key("")
@@ -1465,6 +1535,7 @@ class App:
         self.note_end()
 
     def _legacy_advance(self):
+        if not self.songs: return
         _, notes = self.songs[self.idx_song]
         if self.pos >= len(notes):
             self.set_status("这首已经弹完了，按 F10 从头再来")
@@ -1512,23 +1583,28 @@ class App:
         self.set_status("已回到开头")
 
     def save_current(self):
+        self.cancel_delete()
         if self.recording and not self.finish_record(): return
         self.release_all()
         notes = parse_notes(self.edit.get())
         if not notes:
             messagebox.showwarning("提示", "请输入数字（1-7）")
             return
-        name = self.songs[self.idx_song][0]
-        self.songs[self.idx_song] = (name, notes)
         try:
-            save_songs(self.songs)
-        except Exception as e:
-            messagebox.showerror("存不进去",
-                                 f"写 songs.txt 失败：{e}\n\n"
-                                 "把程序放在桌面或文档里再试，别放在 Program Files 下面。")
+            if self.songs:
+                name = self.songs[self.idx_song][0]
+                change_song(self.sources[self.idx_song], (name,notes))
+            else:
+                path = Path(SONGS_FILE)
+                raw = path.read_bytes() if path.exists() else b""
+                raw.decode("utf-8-sig")
+                write_atomic(path,raw+("\n新曲 = "+" ".join(notes)+"\n").encode("utf8"))
+            self.songs = load_songs(self.sources)
+        except (ValueError,OSError) as e:
+            messagebox.showerror("保存失败",str(e),parent=self.root)
             return
-        self.reset()
-        self.set_status(f"已保存到 songs.txt（{len(notes)} 个音）")
+        self.refresh_song_menu()
+        self.set_status(f"已保存到随心弹（{len(notes)} 个音）")
 
     # ---- 热键（极速轮询，只负责发现按下/抬起，立刻丢进队列）
     def hotkey_loop(self):
@@ -1586,13 +1662,15 @@ class App:
         if self.running: self._drain_after=self.root.after(3,self.drain)
 
     def toggle_record(self):
+        self.cancel_delete()
+        if not self.songs: return
         if self.recording: return self.finish_record()
         self.release_all()
         self.restart()
         self.record_title=self.songs[self.idx_song][0]
         self.events=[]
         self.recording=True
-        self.record_button.config(text="结束录制",bg="#b44f54")
+        self.record_button.config(text="结束录制",style="Catalog.Danger.TButton")
         self.rec_label.config(text="等待首音 · 回到游戏按 "+self.hotkeys["hold"])
         self.set_status("从第一声开始计时，弹完后可保存到音游")
 
@@ -1600,7 +1678,7 @@ class App:
         if not self.recording: return True
         self.note_end(auto=False)
         self.recording=False
-        self.record_button.config(text="开始录制",bg=ACCENT)
+        self.record_button.config(text="开始录制",style="Catalog.Primary.TButton")
         self.rec_label.config(text="录制按住时长与起音间隔")
         if not self.events:
             self.set_status("没有录到音符")
@@ -1615,7 +1693,7 @@ class App:
                 self.set_status("本次录制未保存")
         except Exception as exc:
             self.recording=True
-            self.record_button.config(text="重试保存",bg="#b44f54")
+            self.record_button.config(text="重试保存",style="Catalog.Danger.TButton")
             messagebox.showerror("保存失败",str(exc),parent=self.root)
             return False
         finally:
@@ -1623,6 +1701,7 @@ class App:
         return True
 
     def note_begin(self,stamp=None):
+        if not self.songs: return
         if self.note_down is not None: self.note_end(stamp,False)
         if not is_game_window(foreground_title()): return
         _, notes = self.songs[self.idx_song]

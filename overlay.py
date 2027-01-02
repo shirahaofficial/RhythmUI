@@ -315,10 +315,12 @@ def load_font(size, bold=True):
     return ImageFont.load_default()
 
 
+COUNTDOWN_SECONDS = 1.0
 DEFAULT_CONFIG = {
+    "scroll_speed": 1.0,
     "mode": 7,
     "auto_play": False,
-    "fps": 144,
+    "fps": 240,
     "judge_offset": 0,
     "lane_left": 0.20,
     "lane_right": 0.80,
@@ -341,7 +343,7 @@ def load_config():
                 cfg.update(json.load(f))
     except Exception:
         pass
-    for key,lo,hi in (("approach",.1,15),("block_scale",.1,2),("block_aspect",.1,4),
+    for key,lo,hi in (("scroll_speed",.5,5),("approach",.1,15),("block_scale",.1,2),("block_aspect",.1,4),
                       ("lane_left",0,1),("lane_right",0,1),("key_y",0,1),
                       ("judge_hold",0,10),("judge_offset",-1000,1000),("fps",60,240)):
         if not isinstance(cfg[key],(int,float)) or not lo<=cfg[key]<=hi:
@@ -349,6 +351,8 @@ def load_config():
     if cfg["mode"] not in (4,7): cfg["mode"]=7
     for key in ("sheet_intervals","sheet_holds","sheet_gaps","best_percent"):
         if not isinstance(cfg.get(key),dict): cfg[key]={}
+    stars=cfg.get("starred",[])
+    cfg["starred"]=list(dict.fromkeys(v for v in stars if isinstance(v,str))) if isinstance(stars,list) else []
     return cfg
 
 
@@ -519,11 +523,24 @@ class Art:
         self.blocks_num = [self._make_block(i, *LANE_COLORS[i]) for i in range(7)]
         self.blocks = self.blocks_num[:self.n]
         self.judges = self._make_judges()
+        # 判定字的缩放只取决于窗口大小，开演前备好各档，避免每帧重采样。
+        self.judge_frames = {}
+        for kind,img in self.judges.items():
+            frames = [img, img, img]
+            for step in range(3,19):
+                k = 1 + step / 100
+                frames.append(img.resize((int(img.width*k),int(img.height*k)),Image.BILINEAR))
+            self.judge_frames[kind] = frames
+            for frame in frames:
+                prepare_sprite(frame)
+        for block in self.blocks_num:
+            prepare_sprite(block)
         self.font_combo = load_font(max(18, int(H * 0.045)))
         self.font_small = load_font(max(12, int(H * 0.018)))
         self.font_ui = load_font(max(16, int(H * 0.028)))
 
-    MAP4 = {0: 0, 1: 1, 2: 0, 3: 1, 4: 2, 5: 3, 6: 2}
+    # 原音 1~7 依次落到 F K D F J K J，D/F/J/K 四个实体键仍对应轨道 0~3。
+    MAP4 = {0: 1, 1: 3, 2: 0, 3: 1, 4: 2, 5: 3, 6: 2}
 
     @staticmethod
     def map_lane(lane7, n):
@@ -602,7 +619,9 @@ def prepare_sprite(im):
         r,g,b,mask=im.split()
         src=Image.merge("RGB",(b,g,r))
         src.putalpha(255)
-        im._dib_sprite=src,mask
+        flat=Image.new("RGBA",im.size)
+        flat.paste(src,(0,0),mask)
+        im._dib_sprite=src,mask,flat
     return im._dib_sprite
 
 class Overlay:
@@ -636,13 +655,17 @@ class Overlay:
         self.hover_item = -1
         self.status_until = 0.0
         self.status_text = ""
-        self.interval_override = None
         self._click_pending = False
         self._click_pos = (0, 0)
         self._held_lanes = set()
         self.long_notes={}
         self.demo=False
         self.caret = 0
+        self.pending_delete = None
+        self.delete_buttons = {}
+        self._speed_track = None
+        self._speed_drag = False
+        self._dance = None
         self._h_drag = False
         self._h_track = None
         self._panel_rect = None
@@ -712,6 +735,22 @@ class Overlay:
             elif ev in (0x0201, 0x0203):        # 左键 / 双击
                 self._enter_list()
             return 0
+        if msg in (0x0201,0x0203) and self.panel == "list" and not self.collapsed:
+            x,y = ctypes.c_short(lp & 65535).value, ctypes.c_short(lp >> 16).value
+            if self._hit(x,y,self._speed_track):
+                self._speed_drag=True
+                user32.SetCapture(W.HWND(hwnd))
+                self._slide_speed(x)
+                return 0
+        if self._speed_drag and msg in (0x0200,0x0202,0x0215):
+            if msg != 0x0215:
+                self._slide_speed(ctypes.c_short(lp & 65535).value)
+            if msg != 0x0200:
+                self._speed_drag=False
+                if msg == 0x0202:
+                    user32.ReleaseCapture()
+                save_config(self.cfg)
+            return 0
         if msg == 0x020A and self.panel == "settings" and hasattr(self,"_max_scroll"):
             delta = ctypes.c_short((wp >> 16) & 0xFFFF).value
             self.h_scroll = min(self._max_scroll, max(0,self.h_scroll + (-1 if delta>0 else 1)))
@@ -733,7 +772,8 @@ class Overlay:
         if msg == 0x020A and self.panel in ("list", "pick"):  # WM_MOUSEWHEEL
             delta = ctypes.c_short((wp >> 16) & 0xFFFF).value
             n = len(self.sheets)
-            visible = min(n, 10)
+            self.pending_delete = None
+            visible = min(n, songbook.library_rows(self.H))
             step = -2 if delta > 0 else 2
             self.list_scroll = max(0, min(max(0, n - visible), self.list_scroll + step))
             return 0
@@ -1195,8 +1235,8 @@ class Overlay:
         self.was_down=[False]*7
         self.judge={"kind":"","until":0}
         self._pending_start = (idx, gaps)
-        self._countdown = time.perf_counter() + 3.0
-        self._toast(self.sheets[idx]["name"])
+        self._countdown = time.perf_counter() + COUNTDOWN_SECONDS
+        self.status_text = ""
 
     def _check_focus(self):
         t = time.perf_counter()
@@ -1288,6 +1328,46 @@ class Overlay:
         if self._pending_expand is not None and now >= self._pending_expand and self.flip_t0 is None:
             self._expand()
 
+    def _slide_speed(self, x):
+        left,_,right,_ = self._speed_track
+        self.cfg["scroll_speed"]=round(min(5,max(.5,.5+4.5*(x-left)/max(1,right-left))),1)
+
+    def _open_dance(self):
+        import subprocess
+        path=os.path.join(BASE,"dance","live.py")
+        if not os.path.isfile(path):
+            self._toast("缺少跟跳模块，请检查 dance 文件夹")
+            return
+        try:
+            self._dance = subprocess.Popen(
+                [os.path.join(BASE,"runtime","pythonw.exe"),"-B","-X","utf8",path,str(self.hwnd)],
+                cwd=BASE, creationflags=subprocess.CREATE_NO_WINDOW)
+        except OSError as exc:
+            self._toast("跟跳启动失败："+str(exc))
+            return
+        self.panel="dance"
+        self._panel_key=None
+        self._tray_remove()
+        user32.ShowWindow(self.hwnd,0)
+
+    def _delete_click(self, x, y):
+        if self.pending_delete is not None:
+            idx = self.pending_delete
+            self.pending_delete = None
+            if self._hit(x,y,self._btn_rects.get("confirm_delete")):
+                try:
+                    encore.remove(self,idx)
+                    save_config(self.cfg)
+                    self._toast("已移至删除目录")
+                except (OSError,ValueError) as exc:
+                    self._toast(str(exc))
+            return True
+        for idx,rect in self.delete_buttons.items():
+            if self._hit(x,y,rect):
+                self.pending_delete=idx
+                return True
+        return False
+
     def _panel_poll(self):
         x, y = self._cursor()
         click = False
@@ -1298,22 +1378,31 @@ class Overlay:
         typed = list(getattr(self, "_panel_keys", []))
         self._panel_keys = []
 
-        if self.panel in ("result","delete"):
+        if self.panel == "result":
             if not click:return
             for action,rect in self._btn_rects.items():
                 if not self._hit(x,y,rect): continue
                 if action=="retry":
                     self._start_with_countdown(self.sheet_index)
-                elif action=="delete":
-                    try:
-                        encore.remove(self)
-                        save_config(self.cfg)
-                        self._toast("录制曲目已移除")
-                    except Exception as exc: self._toast(str(exc))
-                    self._enter_list()
                 else: self._enter_list()
                 return
             return
+
+        if click and self.panel in ("pick","list"):
+            if self._delete_click(x,y):
+                return
+            for idx in self._row_ids:
+                if self._hit(x,y,self._btn_rects.get(f"star_{idx}")):
+                    name=self.sheets[idx]["name"]
+                    stars=self.cfg["starred"]
+                    if name in stars:
+                        stars.remove(name)
+                    else:
+                        stars.insert(0,name)
+                        self.list_scroll=0
+                    self.hover_item=-1
+                    save_config(self.cfg)
+                    return
 
         if self.panel == "pick":
             self.hover_item = -1
@@ -1347,6 +1436,15 @@ class Overlay:
                     break
             if not click:
                 return
+            for key,delta in (("slower",-.1),("faster",.1),("reset_speed",0)):
+                if self._hit(x,y,self._btn_rects.get(key)):
+                    value=self.cfg["scroll_speed"]+delta if delta else 1.
+                    self.cfg["scroll_speed"]=round(max(.5,min(5,value)),1)
+                    save_config(self.cfg)
+                    return
+            if self._hit(x,y,self._btn_rects.get("dance")):
+                self._open_dance()
+                return
             online = self._hit(x,y,self._btn_rects.get("online"))
             if online or self._hit(x,y,self._btn_rects.get("free")):
                 self.panel="free"
@@ -1368,12 +1466,6 @@ class Overlay:
                     self._enter_list()
                     user32.ShowWindow(self.hwnd,SW_SHOWNOACTIVATE)
                 return
-            for idx,rect in getattr(self,"delete_buttons",{}).items():
-                if self._hit(x,y,rect):
-                    self.panel="delete"
-                    self.remove_index=idx
-                    self._btn_rects={}
-                    return
             if self._mode_rect and self._hit(x, y, self._mode_rect):
                 new_mode = 4 if int(self.cfg.get("mode", 7)) == 7 else 7
                 self.cfg["mode"] = new_mode
@@ -1550,8 +1642,10 @@ class Overlay:
         self._panel_keys.clear()
         self._click_pending=False
         self._row_rects=[]
+        self._row_ids=[]
         self._btn_rects={}
         self.delete_buttons={}
+        self.pending_delete=None
         self.long_notes={}
         self.panel = "list"
         self.hover_item = -1
@@ -1580,15 +1674,6 @@ class Overlay:
         self.h_scroll = 0
         self._max_scroll = max(0,len(self.edit_notes)-8)
 
-    def _effective_interval(self):
-        if self.sheet_index < 0:
-            return None
-        sh = self.sheets[self.sheet_index]
-        if self.interval_override:
-            return float(self.interval_override)
-        saved = (self.cfg.get("sheet_intervals") or {}).get(sh["name"])
-        return float(saved) if saved else float(sh["interval"])
-
     def _start_sheet(self, idx, interval=None, gaps=None):
         if not self.sheets:
             return
@@ -1603,7 +1688,6 @@ class Overlay:
         if interval is None:
             saved = (self.cfg.get("sheet_intervals") or {}).get(sh["name"])
             interval = float(saved) if saved else None
-        self.interval_override = interval
         notes = []
         used_gaps = None
         try:
@@ -1654,11 +1738,6 @@ class Overlay:
         self._first_note = 0
         save_config(self.cfg)
         self.start=time.perf_counter()
-        if used_gaps is not None:
-            self._toast(sh["name"]+"   /   "+("D F J K" if n_lanes==4 else "A S D F J K L"))
-        else:
-            eff = self._effective_interval()
-            self._toast("%s   间隔 %dms" % (sh["name"], round(eff) if eff else 0))
 
     def _sync_digits(self):
         # Keep 0 as a timed rest; it advances rhythm without creating a note.
@@ -1881,7 +1960,7 @@ class Overlay:
         if not bar:
             return
         n = len(self.sheets)
-        visible = min(n, 10)
+        visible = min(n, songbook.library_rows(self.H))
         if n <= visible:
             return
         frac = (cy - bar[1]) / float(max(1, bar[3] - bar[1]))
@@ -1918,22 +1997,33 @@ class Overlay:
             d.ellipse((x-r,y-r,x+r,y+r),fill=(0,0,0,125))
 
     def _tick(self):
+        if self._dance is not None:
+            code = self._dance.poll()
+            if code is None:
+                return
+            self._dance = None
+            self._tray_add()
+            self._enter_list()
+            user32.ShowWindow(self.hwnd,SW_SHOWNOACTIVATE)
+            if code:
+                self._toast("跟跳未能运行，请检查 dance 文件夹和错误日志")
         if self.collapsed:
             self._tick_icon()
             return
         self._layout()
         self._check_focus()
         if self._countdown is not None and not self._game_active():
-            self._countdown = time.perf_counter()+3.0
+            self._countdown = time.perf_counter()+COUNTDOWN_SECONDS
             self._toast("请点一下游戏画面，回到游戏后再开始")
         if self._countdown is not None and time.perf_counter() >= self._countdown:
             self._countdown = None
             idx,gaps=self._pending_start
             self._pending_start=None
+            self.status_text=""
             self._start_sheet(idx,gaps=gaps)
         event=bool(getattr(self,"_click_pending",False) or self._panel_keys)
         self._poll()
-        if self.collapsed or not self.running:
+        if self._dance is not None or self.collapsed or not self.running:
             return
         if self.panel:
             self._surface=None
@@ -1944,12 +2034,12 @@ class Overlay:
                          for k,rect in group.items() if self._hit(*mouse,rect))
             if self._hit(*mouse,self._mode_rect):cursor+=("mode",)
             key=(self.art,self.panel,self.hover_item,self.list_scroll,getattr(self,"h_scroll",0),
-                 self.status_text if t<self.status_until else "",cursor,self._auto_play)
+                 self.pending_delete, self.status_text if t<self.status_until else "",cursor,self._auto_play,self.cfg["scroll_speed"])
             if not animated and not event and key==getattr(self,"_panel_key",None):
                 return
             self._panel_key=None if animated else key
-            frame=Image.new("RGBA",(self.W,self.H)) if self.panel in ("result","delete") else self.static.copy()
-            if self.panel in ("result","delete"):
+            frame=Image.new("RGBA",(self.W,self.H)) if self.panel != "settings" else self.static.copy()
+            if self.panel == "result":
                 encore.modal(self,frame,load_font)
             elif self.panel == "settings":
                 self._draw_settings(frame)
@@ -1974,24 +2064,35 @@ class Overlay:
             d.line([(round(art.left),y),(round(art.right),y)],fill=(106,138,150,150),width=max(2,int(self.H*.0035)))
             if art.n==4:
                 self._masks(d)
+            self._clear_until = y - (art.block_w if art.n==4 else max(2,int(self.H*.0035)))
             frame.paste(self._backdrop)
         else:
             for box in self._dirty:
-                frame.paste(self._backdrop.crop(box),box)
+                if box[3] <= self._clear_until:
+                    frame.paste(0,box)
+                else:
+                    frame.paste(self._backdrop.crop(box),box)
         dirty=self._dirty=[]
         def mark(x,y,w,h):
             box=(max(0,x),max(0,y),min(self.W,x+w),min(self.H,y+h))
             if box[0]<box[2] and box[1]<box[3]:
                 dirty.append(box)
-        def sprite(img,x,y):
+        def sprite(img,x,y,*,blend=False):
+            src,mask,flat=prepare_sprite(img)
+            right,bottom=x+img.width,y+img.height
+            # 空白处直接复制预乘像素。与判定线、长音或其他图形相交时保留混合。
+            if not blend and bottom <= self._clear_until and not any(
+                    x<r and right>l and y<b and bottom>t for l,t,r,b in dirty):
+                frame.paste(flat,(x,y))
+            else:
+                frame.paste(src,(x,y),mask)
             mark(x,y,img.width,img.height)
-            src,mask=prepare_sprite(img)
-            frame.paste(src,(x,y),mask)
         def label_note(x,y,number,size):
             im,dx,dy=cached_text(load_font(size),number,"mm",1,(78,54,65,140),"#fff9e8")
-            sprite(im,x+dx,y+dy)
+            # 长音底色刚画好，整段区域要到回调结束后才计入 dirty。
+            sprite(im,x+dx,y+dy,blend=True)
         d=ImageDraw.Draw(frame)
-        approach = float(self.cfg.get("approach", 1.7))
+        approach = float(self.cfg.get("approach", 1.7)) / self.cfg["scroll_speed"]
         now_real = time.perf_counter()
         for scan, due in list(self._down_scans.items()):
             if now_real >= due:
@@ -2045,11 +2146,8 @@ class Overlay:
                 lane = self.judge.get("lane", -1)
                 cx = art.lane_cx(lane) if 0 <= lane < 7 else self.W / 2.0
                 age = self.judge["until"] - time.perf_counter()
-                k = 1.0 + 0.18 * max(0.0, min(1.0, (age - 0.40) / 0.15))
-                if k > 1.02:
-                    im2 = img.resize((int(img.width * k), int(img.height * k)), Image.BILINEAR)
-                else:
-                    im2 = img
+                step = max(0,min(18,round((age-.40)*120)))
+                im2 = art.judge_frames[kind][step]
                 top = int(art.key_y - art.block_h * 0.55 - im2.height)
                 sprite(im2,int(cx-im2.width/2),max(0,top))
         if self.calib_dts is not None and self._song_end_at is not None and now > self._song_end_at:
@@ -2091,22 +2189,23 @@ class Overlay:
         if 0<=self.sheet_index<len(self.sheets) and self.notes:
             title=self.sheets[self.sheet_index]["name"]
             if len(title)>16: title=title[:15]+"…"
-            label((self.W-18,16+unit),title+"   /   "+str(art.n)+" 键",small,"rm",2,"#674a36")
-        if self.status_text and time.perf_counter()<self.status_until:
-            label((self.W//2,round(self.H*.66)),self.status_text[:34],small,"mm",2,"#674a36")
+            label((self.W-18,16+unit),title,small,"rm",2,"#674a36")
         if self._countdown is not None and self._game_active():
-            number=str(max(1,math.ceil(self._countdown-time.perf_counter())))
-            font=load_font(round(self.H*.16))
-            label((self.W//2+4,round(self.H*.38)+4),number,font,"mm",0,"black",(0,0,0,160))
-            label((self.W//2,round(self.H*.38)),number,font,"mm",3,"#745333","#fff2ca")
+            title=self.sheets[self._pending_start[0]]["name"]
+            font=load_font(round(self.H*.05))
+            if font.getlength(title)>self.W*.85:
+                title=title[:max(1,int(len(title)*self.W*.8/font.getlength(title)))]+"…"
+            label((self.W//2,round(self.H*.38)),title,font,"mm",3,"#745333","#fff2ca")
+        elif self.status_text and time.perf_counter()<self.status_until:
+            label((self.W//2,round(self.H*.66)),self.status_text[:34],small,"mm",2,"#674a36")
         self._present(frame,self.rect[0],self.rect[1])
 
     def run(self):
         deadline=time.perf_counter()
         try:
-            fps=max(60,min(240,int(self.cfg.get("fps",144))))
+            fps=max(60,min(240,int(self.cfg.get("fps",240))))
         except (ValueError,TypeError):
-            fps=144
+            fps=240
         try:
             while self.running:
                 while user32.PeekMessageW(ctypes.byref(self._msg),None,0,0,PM_REMOVE):
@@ -2118,7 +2217,13 @@ class Overlay:
                     time.sleep(min(.001,deadline-now))
                     continue
                 self._tick()
-                rate=(60 if self.flip_t0 is not None else 24) if self.collapsed else (60 if self.panel else fps)
+                if self._dance is not None:
+                    time.sleep(.020)
+                    continue
+                if self.collapsed:
+                    rate = 60 if self.flip_t0 is not None else 24
+                else:
+                    rate = 60 if self.panel or self._countdown is not None else fps
                 period=1/rate
                 deadline=now+period if now-deadline>period else deadline+period
         finally:

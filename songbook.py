@@ -1,4 +1,5 @@
 """星布谷地 · 乐谱界面。布局和命中区域共用同一组坐标。"""
+import math
 import time
 from PIL import ImageDraw
 
@@ -12,12 +13,19 @@ MINT='#d8efe0'
 HONEY='#ffdf93'
 COCOA='#503b2b'
 
+def library_rows(height):
+    # 小窗口少放几行，避免为了容纳十首歌把文字和按钮挤得太小。
+    return max(4, min(10, int((height * 2 / 3 / .83 - 290) / 46)))
+
+
 class Canvas:
     def __init__(self, app, frame, font, w, h, right=False):
         self.d=ImageDraw.Draw(frame)
         self.font=font
-        self.s=s=min(max(.83,app.H/864), (app.W-20)/(w+20), (app.H-20)/(h+20))
-        self.x=round(app.W-(w+24)*s) if right else round((app.W-w*s)/2)
+        # 右侧曲库保持紧凑，编辑器和结算页沿用原比例。
+        scale = (app.H * 2 / 3) / (290 + 46 * library_rows(app.H)) if right else max(.83,app.H/864)
+        self.s=s=min(scale, (app.W-20)/(w+20), (app.H-20)/(h+20))
+        self.x=round(app.W-(w+12)*s) if right else round((app.W-w*s)/2)
         self.y=round((app.H-h*s)/2)
         self.a=app
         self.mouse=app._cursor()
@@ -50,6 +58,16 @@ class Canvas:
         rect=self.box(x,y,w,h,h/2,('#338578' if hover else TEAL) if primary else (HONEY if hover else '#f3e8ce'))
         self.text(x+w/2,y+h/2,label,16,CREAM if primary else INK,'middle',w-8)
         return rect
+    def trash(self,x,y):
+        bg='#fad9c8' if self.a._hit(*self.mouse,self.rect(x,y,54,34)) else '#f9e9dc'
+        rect=self.box(x,y,54,34,16,bg)
+        red='#984f40'
+        self.box(x+20,y+12,14,14,3,bg,red,2)
+        self.box(x+18,y+9,18,2,1,red)
+        self.box(x+24,y+6,6,2,1,red)
+        for offset in (24,29):
+            self.box(x+offset,y+15,1,7,0,red)
+        return rect
     def title(self,name,width):
         self.box(24,21,42,42,21,TEAL)
         for x,y in [(34,47),(47,44)]:
@@ -64,35 +82,69 @@ class Canvas:
             self.box(20,y,w-40,36,18,COCOA)
             self.text(w/2,y+18,a.status_text,15,CREAM,'middle',w-60)
 
+def library_order(a):
+    rank={name:i for i,name in enumerate(a.cfg.get('starred',[]))}
+    # 只排列显示位置，编辑、删除和演奏仍使用原始索引。
+    return sorted(range(len(a.sheets)),key=lambda i:rank.get(a.sheets[i]['name'],len(rank)))
+
+def library_position(a,name):
+    return next((pos for pos,i in enumerate(library_order(a)) if a.sheets[i]['name']==name),0)
+
+def draw_star(c,y,active):
+    points=[]
+    for j in range(10):
+        r=5.6 if j%2 else 11.5
+        angle=j*math.pi/5
+        points.append(c.rect(45+r*math.sin(angle),y+21-r*math.cos(angle),0,0)[:2])
+    c.d.polygon(points,fill='#ffca45' if active else CREAM)
+    c.d.line(points+[points[0]],fill='#ad6815' if active else '#b69b70',
+             width=max(1,round(1.6*c.s)),joint='curve')
+    return c.rect(22,y,43,42)
+
 def library(a,frame,font,pick):
     n=len(a.sheets)
-    count=min(n,10)
-    w,h=432,184+count*46
+    count=min(n,library_rows(a.H))
+    top=108 if pick else 214
+    w,h=432,top+76+count*46
     c=Canvas(a,frame,font,w,h,True)
-    c.title('编辑乐谱' if pick else '我的乐谱',190)
+    c.title('编辑乐谱' if pick else 'RhythmUI',190)
     a._mode_rect=None
+    a._speed_track=None
     a.delete_buttons={}
     if pick:
-        c.text(402,42,'选择要修改的曲目',15,MUTED,'right')
+        c.text(402,42,'点击曲名编辑',15,MUTED,'right')
     else:
-        a._btn_rects['free']=c.button(205,24,97,36,'随心弹',True)
-        a._mode_rect=c.button(310,24,96,36,'%s 键模式'%a.cfg.get('mode',7))
-    c.text(28,88,'共 %d 首'%n,15,MUTED)
-    if not pick:
-        a._btn_rects['online']=c.button(110,72,100,31,'在线曲库')
-    c.text(400,88,'点击编辑' if pick else '点击演奏    /    个人最佳',15,TEAL,'right')
+        a._mode_rect=c.button(300,24,107,36,'%s 键模式'%a.cfg.get('mode',7))
+        for i,(name,label) in enumerate([('online','在线曲库'),('free','随心弹'),('dance','节奏跟跳')]):
+            a._btn_rects[name]=c.button(24+i*131,76,122,38,label,i==2)
+        speed=a.cfg['scroll_speed']
+        c.box(24,125,384,50,16,'#f4edd8')
+        c.text(36,150,'全局流速',15)
+        for key,x,label in [('slower',105,'−'),('faster',306,'+')]:
+            a._btn_rects[key]=c.button(x,135,30,30,label)
+        a._speed_track=c.rect(145,132,151,36)
+        fill=151*(speed-.5)/4.5
+        c.box(145,147,151,6,3,'#d6c9ac')
+        if fill>0: c.box(145,147,fill,6,3,TEAL)
+        c.box(145+fill-9,141,18,18,9,TEAL)
+        c.box(145+fill-5,145,10,10,5,CREAM)
+        a._btn_rects['reset_speed']=c.box(341,134,60,32,12,MINT)
+        c.text(371,150,'%.1f×'%speed,16,TEAL,'middle')
+    c.text(27,top-20,'我的乐谱  ·  %d 首'%n,15,MUTED)
+    c.text(400,top-20,'管理曲目' if pick else '点击演奏    /    个人最佳',14,TEAL,'right')
     a.list_scroll=max(0,min(a.list_scroll,n-count))
     a._row_rects,a._row_ids=[],[]
+    order=library_order(a)
     for j in range(count):
-        i=j+a.list_scroll
+        i=order[j+a.list_scroll]
         song=a.sheets[i]
-        y=108+j*46
+        y=top+j*46
         hover=a.hover_item==i
         recent=song['name']==a.cfg.get('sheet')
         rect=c.box(21,y,380,42,15,MINT if hover else ('#fceac0' if recent else PAPER))
         a._row_rects.append(rect)
         a._row_ids.append(i)
-        c.text(46,y+21,'%02d'%(i+1),14,TEAL if hover else MUTED,'middle',43)
+        a._btn_rects[f'star_{i}']=draw_star(c,y,song['name'] in a.cfg.get('starred',[]))
         import encore
         best=a.cfg.get("best_percent",{}).get(song['name'])
         recorded=song.get("recorded",False)
@@ -101,22 +153,28 @@ def library(a,frame,font,pick):
             c.box(66,y+9,43,24,10,'#ece1fa')
             c.text(87,y+21,'录制',13,'#734f8d','middle')
         left=115 if recorded else 72
-        c.text(left,y+21,title,17,INK,limit=(337 if pick else 252)-left)
+        pending=getattr(a,"pending_delete",None)==i
+        c.text(left,y+21,title,17,INK,limit=(211 if pending else 332 if pick else 252)-left)
+        if pending:
+            c.text(243,y+21,'删除？',14,'#984f40','middle')
+            a._btn_rects['confirm_delete']=c.box(272,y+4,62,34,17,'#f6d6c8')
+            c.text(303,y+21,'确定',15,'#903f33','middle')
+            a._btn_rects['cancel_delete']=c.button(343,y+4,54,34,'取消',True)
+            continue
         if pick:
-            c.text(375,y+20,'编辑',13,TEAL,'middle')
+            a.delete_buttons[i]=c.trash(343,y+4)
         else:
             c.text(337,y+21,encore.fmt(best) if best is not None else '—',15,TEAL if best is not None else MUTED,'right')
             if recorded:
-                a.delete_buttons[i]=c.box(346,y+4,51,34,12,'#fae1d7')
-                c.text(371,y+21,'删除',14,'#954939','middle')
+                a.delete_buttons[i]=c.trash(343,y+4)
             else:
                 c.d.polygon([c.rect(x,y+v,0,0)[:2] for x,v in [(370,14),(370,28),(381,21)]],TEAL if hover else '#ad8c58')
     a._scroll_bar=None
     if n>count:
         length=count*46-4
-        a._scroll_bar=c.box(405,108,9,length,4,LINE)
+        a._scroll_bar=c.box(405,top,9,length,4,LINE)
         th=max(25,length*count/n)
-        a._scroll_thumb=c.box(405,108+(length-th)*a.list_scroll/(n-count),9,th,4,TEAL)
+        a._scroll_thumb=c.box(405,top+(length-th)*a.list_scroll/(n-count),9,th,4,TEAL)
     y=h-58
     c.box(26,y-12,380,1,0,LINE)
     buttons=[('import','新建乐谱',146),('back','返回选曲',146)] if pick else [('settings','编辑乐谱',100)]

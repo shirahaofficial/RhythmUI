@@ -3,7 +3,7 @@ from pathlib import Path
 from functools import lru_cache
 from PIL import Image, ImageDraw
 import time, math, os
-from songbook import Canvas, TEAL, CREAM, INK, MUTED, LINE, PAPER, HONEY
+from songbook import library_position, Canvas, TEAL, CREAM, INK, MUTED, LINE, PAPER, HONEY
 import sheets
 
 ROOT=Path(__file__).resolve().parent
@@ -54,16 +54,21 @@ def load(folder):
             continue
     return sorted(rows,key=lambda s:not s.get('recorded'))
 
-def remove(a):
-    sh=a.sheets[a.remove_index]
+def remove(a,idx):
+    sh=a.sheets[idx]
     path=Path(sh['path'])
-    if not sh.get('recorded') or path.parent.resolve()!=Path(a._sheet_dir()).resolve():
-        raise ValueError('只可删除录制曲目')
-    archive=path.parent/'已删除录制'
+    base=Path(a._sheet_dir()).resolve()
+    if (path.suffix.lower() != '.txt' or path.is_symlink() or
+            path.resolve().parent!=base or path.parent.resolve()!=base):
+        raise ValueError('只能移除当前乐谱目录中的曲目')
+    archive=base/('已删除录制' if sh.get('recorded') else '已删除乐谱')
+    if archive.resolve().parent!=base:
+        raise ValueError('删除目录无效')
     archive.mkdir(exist_ok=True)
     path.rename(archive/(str(time.time_ns())+'_'+path.name))
     for key in ['best_percent','sheet_holds','sheet_intervals','sheet_gaps']:
         a.cfg.get(key,{}).pop(sh['name'],None)
+    if sh['name'] in a.cfg.get('starred',[]): a.cfg['starred'].remove(sh['name'])
     if a.cfg.get('sheet')==sh['name']: a.cfg['sheet']=''
     a.sheets=load(a._sheet_dir())
     a.sheet_index=-1
@@ -82,7 +87,7 @@ def free_play(a):
     a.sheet_index=-1
     if app.saved:
         a.cfg['sheet']=app.saved
-        a.list_scroll=next((i for i,v in enumerate(a.sheets) if v['name']==app.saved),0)
+        a.list_scroll=library_position(a,app.saved)
         a._toast('已加入音游 · '+app.saved)
 
 def percent(p,g,m):
@@ -113,14 +118,6 @@ def sticker(kind,size):
     return im
 
 def modal(a,frame,font):
-    if a.panel=='delete':
-        c=Canvas(a,frame,font,466,220)
-        c.title('删除录制曲目？',350)
-        c.text(30,94,a.sheets[a.remove_index]['name'],18,INK,limit=405)
-        c.text(30,126,'将移到「已删除录制」，同时清除该曲最佳记录。',15,MUTED)
-        a._btn_rects={'cancel':c.button(26,158,190,40,'取消',True),
-                      'delete':c.button(244,158,190,40,'确认删除')}
-        return
     score=a.result
     kind,ink,tint,headline=(
         ('perfect','#704994','#efe4fa','星光满奏') if score>=9000 else
