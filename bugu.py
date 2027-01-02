@@ -157,14 +157,19 @@ def store_arrangement(folder, chart):
     folder = Path(folder)
     folder.mkdir(parents=True, exist_ok=True)
     content = text.encode("utf-8")
+    fixes = None
     for i in range(1, 10000):
         name = title if i == 1 else f"{title} ({i})"
         target = folder / (name + ".txt")
         try:
             stream = target.open("xb")
         except FileExistsError:
-            if target.read_bytes().replace(b"\r\n", b"\n") != content:
-                continue
+            existing = target.read_bytes().replace(b"\r\n", b"\n")
+            if existing != content:
+                if fixes is None:
+                    fixes = legacy_charts(folder)
+                if match_legacy(fixes, name, existing.decode("utf-8", errors="replace")) != text:
+                    continue
         else:
             try:
                 with stream:
@@ -191,7 +196,7 @@ def restore_downloads(folder):
         if ident in known:
             continue
         try:
-            store_arrangement(folder, arrangement(song.get("title"), recorder_steps(song)))
+            store_arrangement(folder, recorder_chart(song))
             mark_download(folder, ident)
         except (ValueError, OSError):
             continue
@@ -270,11 +275,38 @@ def convert(raw, choose=None):
             raise ValueError("请选择一首竖笛谱")
     if isinstance(song, dict) and isinstance(song.get("song"), dict):
         song = song["song"]
-    steps = recorder_steps(song)
-    return arrangement(song.get("title"), steps)
+    return recorder_chart(song)
 
 
-def recorder_steps(song):
+def recorder_chart(song):
+    sustained = set()
+    steps = recorder_steps(song, sustained)
+    return arrangement(song.get("title"), steps, sustained)
+
+
+def legacy_charts(folder):
+    """只匹配下载原谱可完整复现的旧版输出，不改写用户文件。"""
+    fixes = {}
+    for song in downloaded_songs(folder).values():
+        try:
+            sustained = set()
+            steps = recorder_steps(song, sustained)
+            name, old = arrangement(song["title"], steps)
+            _, new = arrangement(song["title"], steps, sustained)
+        except ValueError:
+            continue
+        if new != old:
+            fixes[(name, old)] = new
+    return fixes
+
+
+def match_legacy(fixes, name, text):
+    # 同名下载的第二份谱面带有编号后缀。
+    base = re.sub(r" \(\d+\)$", "", name)
+    return fixes.get((name, text)) or fixes.get((base, text))
+
+
+def recorder_steps(song, sustained=None):
     if not isinstance(song, dict) or not isinstance(song.get("sheet"), str):
         raise ValueError("请选择包含 sheet 字段的单曲 JSON")
     if song.get("instrument", "recorder") != "recorder":
@@ -293,21 +325,27 @@ def recorder_steps(song):
                 if not steps:
                     raise ValueError("开头不能使用延音")
                 steps[-1][1] = end
+                if sustained is not None:
+                    sustained.add(len(steps) - 1)
             else:
                 steps.append([digit, end])
     return steps
 
 
-def arrangement(name, steps):
+def arrangement(name, steps, sustained=None):
     previous = 0
     holds, body = [], []
-    for digit, end in steps:
+    for index, (digit, end) in enumerate(steps):
         gap = end - previous
         if gap < 1:
             raise ValueError("分拍过密，无法转换为毫秒")
         body.append(f"[{gap}]{digit}")
         if digit != "0":
-            holds.append(str(gap))
+            # MIDI 自带松键时间。竖笛简谱只有显式延音才需要长按。
+            hold = gap
+            if sustained is not None:
+                hold = max(1, gap - 100) if index in sustained else min(60, max(1, gap // 2))
+            holds.append(str(hold))
         previous = end
     if not holds:
         raise ValueError("没有可演奏的音符")
@@ -695,7 +733,7 @@ def show(app):
                 downloaded[song_id] = song
                 search()
                 try:
-                    chart = arrangement(song.get("title"), recorder_steps(song))
+                    chart = recorder_chart(song)
                     import_selected(chart, targets)
                 except (ValueError, OSError) as exc:
                     status.set("原始 JSON 已下载，自动入库失败。 " + str(exc))
@@ -780,7 +818,7 @@ def show(app):
             return
         try:
             if song is not None:
-                result = arrangement(song.get("title"), recorder_steps(song))
+                result = recorder_chart(song)
             elif paste:
                 result = convert(root.clipboard_get(), choose)
             else:

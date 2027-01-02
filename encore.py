@@ -34,6 +34,7 @@ def save_take(folder,title,events):
 
 def load(folder):
     rows=[]
+    fixes=None
     for sh in sheets.load_folder(folder):
         try:
             if any(not 0<=gap<=86400000 for _,gap in sh["steps"]):
@@ -44,9 +45,17 @@ def load(folder):
                     sh["recorded"]=tag==HEADER
                     sh["arranged"]=not sh["recorded"]
                     values=f.readline().split()
+                    line=f.readline()
+                    if sh["arranged"] and sh["name"].startswith("布谷 · ") and line.startswith("["):
+                        if fixes is None:
+                            import bugu
+                            fixes=bugu.legacy_charts(folder)
+                        f.seek(0)
+                        fixed=bugu.match_legacy(fixes,sh["name"],f.read())
+                        if fixed:
+                            values=fixed.splitlines()[1].split()
                     if values[:2]==["#","holds"]:
                         sh["holds"]=[int(x) for x in values[2:] if x.isdecimal() and len(x)<=9]
-                    line=f.readline()
                     if line.startswith("# chords "):
                         sh["chords"]=line.split()[2:]
             rows.append(sh)
